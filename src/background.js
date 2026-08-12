@@ -10,7 +10,9 @@ import {
   buildBaseRules,
   allowRule,
   registrableForHost,
-  allowIdFor,
+  findAllowRule,
+  nextAllowId,
+  staleAllowIds,
   RULE_IDS,
 } from './rules.js';
 import { verifyPin } from './pin.js';
@@ -42,24 +44,32 @@ async function reconcile() {
     removeRuleIds: BASE_RULE_IDS, // removing absent ids is a no-op
     addRules: desired,
   });
-  await expireUnlocks();
+  await sweepUnlocks();
 }
 
 // ── Temporary PIN unlocks (dynamic ALLOW rules with a TTL) ───────────────────
-async function expireUnlocks() {
+// Swept against the LIVE rule set rather than the session record, so an unlock rule
+// left behind by a browser restart or extension reload (which clear storage.session
+// but NOT dynamic rules) is removed on the next tick instead of allowing the site
+// forever.
+async function sweepUnlocks() {
   const { unlocks = {} } = await chrome.storage.session.get('unlocks');
-  const nowMs = Date.now();
-  const removeRuleIds = [];
+  const dynamicRules = await chrome.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = staleAllowIds(dynamicRules, unlocks, Date.now());
+  if (removeRuleIds.length) {
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds });
+  }
+
+  // Drop records whose rule is gone (removed just now, or never made it in).
+  const live = new Set(
+    dynamicRules.map((r) => r.id).filter((id) => !removeRuleIds.includes(id)),
+  );
   let changed = false;
   for (const [domain, info] of Object.entries(unlocks)) {
-    if (info.expiry <= nowMs) {
-      removeRuleIds.push(info.ruleId);
+    if (!live.has(info.ruleId)) {
       delete unlocks[domain];
       changed = true;
     }
-  }
-  if (removeRuleIds.length) {
-    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds });
   }
   if (changed) await chrome.storage.session.set({ unlocks });
 }
@@ -76,7 +86,11 @@ async function unlock(originalUrl) {
   const domain = registrableForHost(host, ALL_DOMAINS);
   if (!domain) return false;
 
-  const ruleId = allowIdFor(domain, ALL_DOMAINS);
+  // Reuse the domain's existing rule id if it already has one (a refresh); otherwise
+  // take the lowest free id. Never derived from the domain's position in config.
+  const dynamicRules = await chrome.declarativeNetRequest.getDynamicRules();
+  const existing = findAllowRule(dynamicRules, domain);
+  const ruleId = existing ? existing.id : nextAllowId(dynamicRules);
   await chrome.declarativeNetRequest.updateDynamicRules({
     removeRuleIds: [ruleId],
     addRules: [allowRule(ruleId, domain)],

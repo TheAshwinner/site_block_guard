@@ -90,8 +90,49 @@ export function registrableForHost(host, domains) {
   return domains.find((d) => h === d || h.endsWith(`.${d}`)) || null;
 }
 
-/** Stable, unique ALLOW-rule id for a configured domain (by position in the list). */
-export function allowIdFor(domain, allDomains) {
-  const i = allDomains.indexOf(domain);
-  return i < 0 ? null : ALLOW_RULE_BASE + i;
+// ── Unlock-rule bookkeeping ──────────────────────────────────────────────────
+// The LIVE dynamic rule set is the source of truth for which unlocks exist, not
+// the session-storage record: dynamic rules survive browser restarts and extension
+// reloads, session storage does not. Anything derived from list position would also
+// drift the moment a domain is added to or removed from config, so ids are
+// allocated against the live rules and each rule carries its own domain.
+
+export function isAllowRuleId(id) {
+  return id >= ALLOW_RULE_BASE;
+}
+
+/** The domain an ALLOW rule unlocks, read back off the rule itself. */
+export function allowRuleDomain(rule) {
+  return rule?.condition?.requestDomains?.[0] ?? null;
+}
+
+/** The existing ALLOW rule for `domain`, if one is already live. */
+export function findAllowRule(dynamicRules, domain) {
+  return (
+    dynamicRules.find((r) => isAllowRuleId(r.id) && allowRuleDomain(r) === domain) || null
+  );
+}
+
+/** Lowest unused id in the ALLOW range. */
+export function nextAllowId(dynamicRules) {
+  const used = new Set(dynamicRules.map((r) => r.id));
+  let id = ALLOW_RULE_BASE;
+  while (used.has(id)) id += 1;
+  return id;
+}
+
+/**
+ * ALLOW rules that should no longer exist: expired, or with no matching live
+ * unlock record (the orphan case — the record was wiped by a restart/reload while
+ * the rule persisted, leaving the site permanently unblocked).
+ */
+export function staleAllowIds(dynamicRules, unlocks, nowMs) {
+  const stale = [];
+  for (const rule of dynamicRules) {
+    if (!isAllowRuleId(rule.id)) continue;
+    const domain = allowRuleDomain(rule);
+    const info = domain ? unlocks[domain] : null;
+    if (!info || info.ruleId !== rule.id || info.expiry <= nowMs) stale.push(rule.id);
+  }
+  return stale;
 }
